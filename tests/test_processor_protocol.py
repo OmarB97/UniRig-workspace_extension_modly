@@ -1422,6 +1422,30 @@ class PipelineGuardrailTests(unittest.TestCase):
         self.assertIn("stderr_tail=warning from runtime", public_message)
         self.assertIn("blender_returncode=0", public_message)
 
+    def test_run_command_reports_real_input_paths_in_stage_failure_diagnostic(self) -> None:
+        original_input_path = self.temp_dir / "avatar.glb"
+        staged_input_path = self.run_dir / "staged.glb"
+        output_path = self.temp_dir / "missing-output.bin"
+        result = subprocess.CompletedProcess(args=["fake"], returncode=1, stdout="", stderr="boom")
+
+        with mock.patch("unirig_ext.pipeline.subprocess.run", return_value=result):
+            with self.assertRaises(pipeline.PipelineError) as ctx:
+                pipeline._run_command(
+                    ["fake"],
+                    cwd=self.temp_dir,
+                    context=self.context,
+                    success_path=output_path,
+                    run_dir=self.run_dir,
+                    stage_name="extract-prepare",
+                    log_stage_name="extract-prepare",
+                    original_input_path=original_input_path,
+                    staged_input_path=staged_input_path,
+                )
+
+        public_message = pipeline.public_error_message(ctx.exception)
+        self.assertIn(f"original_input={original_input_path}", public_message)
+        self.assertIn(f"staged_input={staged_input_path}", public_message)
+
     def test_run_command_tolerates_windows_native_access_violation_for_extract_prepare_when_output_exists(self) -> None:
         output_path = self.temp_dir / "skeleton_npz" / "input" / pipeline.SKIN_DATA_NAME
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2110,6 +2134,8 @@ class PipelineGuardrailTests(unittest.TestCase):
             run_dir=self.run_dir,
             stage_name=stage.name,
             log_stage_name=stage.log_stage_name,
+            original_input_path=stage.original_input_path,
+            staged_input_path=stage.staged_input_path,
         )
 
     def test_run_stage_maps_blender_launch_failure_to_explicit_pipeline_error(self) -> None:

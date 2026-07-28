@@ -456,6 +456,8 @@ def _run_stage(stage: ExecutionStage, *, context: RuntimeContext, run_dir: Path)
         run_dir=run_dir,
         stage_name=stage.name,
         log_stage_name=stage.log_stage_name,
+        original_input_path=stage.original_input_path,
+        staged_input_path=stage.staged_input_path,
     )
 
 
@@ -808,6 +810,8 @@ def _run_command(
     run_dir: Path,
     stage_name: str,
     log_stage_name: str | None = None,
+    original_input_path: Path | None = None,
+    staged_input_path: Path | None = None,
 ) -> None:
     try:
         result = subprocess.run(
@@ -841,6 +845,8 @@ def _run_command(
                 success_path=success_path,
                 log_path=log_path,
                 result=result,
+                original_input_path=original_input_path,
+                staged_input_path=staged_input_path,
             ),
         ) from exc
     tolerated_windows_crash = _should_tolerate_windows_native_access_violation(
@@ -879,6 +885,8 @@ def _run_command(
             success_path=success_path,
             log_path=log_path,
             result=result,
+            original_input_path=original_input_path,
+            staged_input_path=staged_input_path,
         ),
     )
 
@@ -891,13 +899,15 @@ def _build_wrapper_stage_failure_diagnostic(
     success_path: Path,
     log_path: Path,
     result: subprocess.CompletedProcess[str],
+    original_input_path: Path | None = None,
+    staged_input_path: Path | None = None,
 ) -> StageFailureDiagnostic:
     return StageFailureDiagnostic(
         run_id=run_dir.name,
         stage=stage_name,
         error_code=error_code,
-        original_input=UNAVAILABLE,
-        staged_input=UNAVAILABLE,
+        original_input=_path_or_unavailable(original_input_path),
+        staged_input=_path_or_unavailable(staged_input_path),
         runtime_input=UNAVAILABLE,
         expected_output=str(success_path),
         result_json=UNAVAILABLE,
