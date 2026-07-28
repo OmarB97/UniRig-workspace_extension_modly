@@ -100,13 +100,23 @@ def _summarize_weights(container: GlbContainer) -> tuple[dict[str, JointWeightSu
 
 
 def _raise_skin_weight_unavailable(exc: GltfSkinAnalysisError) -> None:
+    detail = str(exc)
+    reason_code = (
+        "skin_weight_data_invalid"
+        if detail.startswith("skin_weight_data_invalid:")
+        else "skin_weight_data_unavailable"
+    )
     failure = {
         "code": "unsafe_for_humanoid_retarget",
         "severity": "error",
-        "reasons": [{"code": "skin_weight_data_unavailable", "message": str(exc)}],
+        "reasons": [{"code": reason_code, "message": detail}],
         "joint_classes": {},
         "weight_summary": {"vertex_count": 0},
-        "remediation": "Export an embedded GLB with POSITION, JOINTS_0, WEIGHTS_0, and one skin, or avoid metadata_mode=humanoid.",
+        "remediation": (
+            "Repair or regenerate the skin weights before animation."
+            if reason_code == "skin_weight_data_invalid"
+            else "Export an embedded GLB with POSITION, JOINTS_0, WEIGHTS_0, and one skin, or avoid metadata_mode=humanoid."
+        ),
     }
     raise HumanoidQualityGateError(failure) from exc
 

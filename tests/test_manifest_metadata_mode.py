@@ -22,9 +22,9 @@ class ManifestMetadataModeTests(unittest.TestCase):
         self.assertEqual(
             params["metadata_mode"]["options"],
             [
-                {"value": "auto", "label": "Auto"},
-                {"value": "legacy", "label": "Legacy Bones"},
-                {"value": "humanoid", "label": "Humanoid Contract"},
+                {"value": "auto", "label": "Safe humanoid"},
+                {"value": "legacy", "label": "Skeleton only"},
+                {"value": "humanoid", "label": "Humanoid metadata"},
             ],
         )
 

@@ -31,9 +31,13 @@ For Modly `process` extensions, the host may provide top-level `workspaceDir` / 
 
 - The canonical workflow output is published to `workspaceDir/Workflows/<input-stem>_unirig.glb`.
 - The `.rigmeta.json` sidecar is written beside that canonical file.
+- The generated GLB and sidecar are both completed under the run directory first. Publication uses a per-target lock, stages both files under run-owned temporary names, and replaces the GLB last as the commit marker. A failed run does not delete or mismatch a previously published pair.
 - `done.result.filePath` points to that canonical workspace artifact so Modly `Add to Scene` treats it as workflow output.
 - If `workspaceDir` is missing, empty, or does not exist, the wrapper keeps the compatible fallback and derives the output path from `input.filePath`.
-- On Linux ARM64, any compatibility mirror back onto the original input path is secondary only; it is NOT the canonical output and does not replace the workspace `done.result.filePath`.
+- On Linux ARM64, publication follows the same clean-input rule: the original input is preserved and is never replaced by the rigged output. There is no compatibility mirror back onto the input path.
+- Embedded glTF/GLB/VRM input is rejected when it already contains a skin or animation data. The rigger requires clean geometry.
+- FBX input is currently refused because the wrapper cannot yet prove that it is free of armatures and animation. Export clean, unrigged GLB first.
+- Multi-mesh containers are refused because upstream UniRig combines every mesh. Export only the largest clean model mesh so debug spheres and accessories cannot be mistaken for body geometry.
 
 ## Humanoid metadata contract
 
@@ -43,10 +47,10 @@ The public Modly process result is unchanged: `done.result.filePath` still conta
 
 ### `metadata_mode`
 
-The public node parameter `metadata_mode` controls humanoid sidecar emission without changing `done.result.filePath` and with **no GLB mutation**:
+The public node parameter `metadata_mode` controls both the default safety gate and humanoid sidecar emission. It does not rewrite the generated GLB to add metadata; **no GLB mutation** is part of the metadata contract:
 
-- `auto` is the default. UniRig tries deterministic humanoid resolution and, if no valid source exists, still writes the legacy-compatible sidecar with a deterministic fallback warning and provenance.
-- `legacy` suppresses humanoid output completely. Even if a companion file or GLB extras exist, the `.rigmeta.json` sidecar omits `humanoid_contract`, humanoid provenance, and humanoid warnings.
+- `auto` is the safe default and fails before publication unless the generated skin can be mapped and validated as a safe humanoid rig. Unsafe animation rigs are refused rather than published with a fallback warning.
+- `legacy` is an explicit diagnostic escape hatch. It suppresses humanoid mapping checks and output completely; the base skin still must be parseable, finite, normalized, and cover every vertex. Passing these structural checks is structural-only evidence, not animation approval: a legacy result is **not animation-approved**.
 - `humanoid` is fail closed. A valid humanoid source is required; if resolution or validation fails, processing emits `error` before `done` and explains how to provide metadata.
 
 Resolution priority is bounded and deterministic: adjacent companion `<output-stem>.humanoid.json` first, read-only GLB extras (`extras.unirig_humanoid`) second, and semantic resolver evidence from the published output GLB when the output skin/rest/weight evidence is strong enough. Any topology profile compatibility remains narrow and evidence-backed; unknown, ambiguous, or asset-specific topology is rejected instead of guessed. Strict humanoid publication remains fail-closed: resolver success alone is not enough; quality-gate checks can still reject unsafe high-region weights, passive/accessory contamination, non-local spread, ambiguity, or contract-insufficient output skeletons.

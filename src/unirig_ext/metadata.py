@@ -7,7 +7,7 @@ from typing import Any
 
 from .bootstrap import RuntimeContext
 from .generation_profile import GenerationProfile, normalize_generation_profile, sidecar_diagnostics
-from .io import sha256_file
+from .io import sha256_file, write_json
 from .humanoid_contract import HumanoidContractError, build_contract_from_declared_data
 from .humanoid_mapping_candidates import CandidateInputError, build_candidate_for_glb, build_semantic_candidates_sidecar
 from .humanoid_source import HumanoidResolutionFailure, probe_humanoid_evidence, resolve_explicit_humanoid_source, resolve_humanoid_source
@@ -92,8 +92,7 @@ def write_sidecar(
         generation_profile=generation_profile,
     )
     destination = sidecar_path_for(output_path)
-    destination.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    return destination
+    return write_json(destination, payload)
 
 
 def _read_optional_humanoid_source(output_path: Path) -> dict[str, Any] | None:

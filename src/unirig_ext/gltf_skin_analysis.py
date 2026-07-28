@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,7 +113,11 @@ def has_skinned_mesh_primitives(gltf: dict[str, Any]) -> bool:
     return False
 
 
-def iter_weighted_vertices(container: GlbContainer) -> Iterable[WeightedVertex]:
+def iter_weighted_vertices(
+    container: GlbContainer,
+    *,
+    mesh_indices: set[int] | None = None,
+) -> Iterable[WeightedVertex]:
     gltf = container.json
     skins = gltf.get("skins") if isinstance(gltf.get("skins"), list) else []
     if len(skins) != 1 or not isinstance(skins[0], dict) or not isinstance(skins[0].get("joints"), list):
@@ -120,7 +125,7 @@ def iter_weighted_vertices(container: GlbContainer) -> Iterable[WeightedVertex]:
     nodes = gltf.get("nodes") if isinstance(gltf.get("nodes"), list) else []
     joint_names = [_node_name(nodes, node_index) for node_index in skins[0]["joints"]]
     emitted = False
-    for primitive in _iter_primitives(gltf):
+    for primitive in _iter_primitives(gltf, mesh_indices=mesh_indices):
         attributes = primitive.get("attributes") if isinstance(primitive.get("attributes"), dict) else {}
         if not attributes:
             continue
@@ -132,8 +137,18 @@ def iter_weighted_vertices(container: GlbContainer) -> Iterable[WeightedVertex]:
         if len(positions) != len(joints) or len(positions) != len(weights):
             raise GltfSkinAnalysisError("skin_weight_data_unavailable: POSITION, JOINTS_0, and WEIGHTS_0 accessor counts differ.")
         for position, joint_row, weight_row in zip(positions, joints, weights):
+            numeric_weights = tuple(float(weight) for weight in weight_row)
+            if not all(math.isfinite(weight) for weight in numeric_weights):
+                raise GltfSkinAnalysisError("skin_weight_data_invalid: WEIGHTS_0 contains a non-finite value.")
+            if any(weight < -1e-7 for weight in numeric_weights):
+                raise GltfSkinAnalysisError("skin_weight_data_invalid: WEIGHTS_0 contains a negative value.")
+            weight_sum = sum(max(0.0, weight) for weight in numeric_weights)
+            if weight_sum > 1e-8 and abs(weight_sum - 1.0) > 0.02:
+                raise GltfSkinAnalysisError(
+                    f"skin_weight_data_invalid: WEIGHTS_0 row sums to {weight_sum:.6f}; expected approximately 1.0."
+                )
             influences: list[tuple[str, float]] = []
-            for joint_slot, weight in zip(joint_row, weight_row):
+            for joint_slot, weight in zip(joint_row, numeric_weights):
                 slot = int(joint_slot)
                 if weight > 0.0:
                     if slot < 0 or slot >= len(joint_names):
@@ -145,13 +160,18 @@ def iter_weighted_vertices(container: GlbContainer) -> Iterable[WeightedVertex]:
         raise GltfSkinAnalysisError("skin_weight_data_unavailable: no mesh primitive with skin weight attributes was found.")
 
 
-def summarize_joint_weights(container: GlbContainer, *, weight_epsilon: float = 0.01) -> tuple[dict[str, JointWeightSummary], dict[str, Any]]:
+def summarize_joint_weights(
+    container: GlbContainer,
+    *,
+    weight_epsilon: float = 0.01,
+    mesh_indices: set[int] | None = None,
+) -> tuple[dict[str, JointWeightSummary], dict[str, Any]]:
     summaries: dict[str, JointWeightSummary] = {}
     vertex_count = 0
     influenced_vertices = 0
     min_y = float("inf")
     max_y = float("-inf")
-    for vertex in iter_weighted_vertices(container):
+    for vertex in iter_weighted_vertices(container, mesh_indices=mesh_indices):
         vertex_count += 1
         min_y = min(min_y, vertex.position[1])
         max_y = max(max_y, vertex.position[1])
@@ -163,9 +183,16 @@ def summarize_joint_weights(container: GlbContainer, *, weight_epsilon: float = 
             summaries.setdefault(joint, JointWeightSummary()).add(vertex.position, weight)
     if vertex_count == 0:
         raise GltfSkinAnalysisError("skin_weight_data_unavailable: no weighted vertices were available.")
+    uncovered_vertices = vertex_count - influenced_vertices
+    if uncovered_vertices:
+        raise GltfSkinAnalysisError(
+            "skin_weight_data_invalid: "
+            f"{uncovered_vertices} of {vertex_count} skinned mesh vertices have zero total weight."
+        )
     return summaries, {
         "vertex_count": vertex_count,
         "influenced_vertices": influenced_vertices,
+        "uncovered_vertices": uncovered_vertices,
         "height_min": round(min_y, 6),
         "height_max": round(max_y, 6),
         "height": round(max_y - min_y, 6),
@@ -203,13 +230,27 @@ def read_accessor(container: GlbContainer, accessor_index: int) -> list[tuple[fl
         end = start + item_size
         if end > len(container.bin_chunk):
             raise GltfSkinAnalysisError(f"Accessor {accessor_index} reads beyond the embedded BIN chunk.")
-        rows.append(struct.unpack_from(fmt, container.bin_chunk, start))
+        row = struct.unpack_from(fmt, container.bin_chunk, start)
+        if accessor.get("normalized") and int(component_type) != 5126:
+            if int(component_type) in {5121, 5123}:
+                divisor = 255.0 if int(component_type) == 5121 else 65535.0
+                row = tuple(float(value) / divisor for value in row)
+            elif int(component_type) in {5120, 5122}:
+                divisor = 127.0 if int(component_type) == 5120 else 32767.0
+                row = tuple(max(float(value) / divisor, -1.0) for value in row)
+        rows.append(row)
     return rows
 
 
-def _iter_primitives(gltf: dict[str, Any]) -> Iterable[dict[str, Any]]:
+def _iter_primitives(
+    gltf: dict[str, Any],
+    *,
+    mesh_indices: set[int] | None = None,
+) -> Iterable[dict[str, Any]]:
     meshes = gltf.get("meshes") if isinstance(gltf.get("meshes"), list) else []
-    for mesh in meshes:
+    for mesh_index, mesh in enumerate(meshes):
+        if mesh_indices is not None and mesh_index not in mesh_indices:
+            continue
         primitives = mesh.get("primitives") if isinstance(mesh, dict) and isinstance(mesh.get("primitives"), list) else []
         for primitive in primitives:
             if isinstance(primitive, dict):

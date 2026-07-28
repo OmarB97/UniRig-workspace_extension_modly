@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -12,6 +13,9 @@ from typing import Callable
 from . import blender_bridge, io
 from .bootstrap import LINUX_ARM64_PERSISTED_STAGE_PROOF_NAMES, REAL_RUNTIME_MODE, RuntimeContext, UniRigError, stage_environment
 from .generation_profile import ARTICULATIONXL_SKELETON_TASK, GenerationProfile, normalize_generation_profile, resolve_generation_profile
+from .gltf_skin_analysis import GltfSkinAnalysisError, read_glb_container, summarize_joint_weights
+from .humanoid_source import HumanoidResolutionFailure, resolve_humanoid_source
+from .metadata_mode import normalize_metadata_mode
 
 
 @dataclass(frozen=True)
@@ -50,7 +54,6 @@ WINDOWS_NATIVE_ACCESS_VIOLATION_CODES = {3221225477, -1073741819}
 # after it has already written its output successfully. SIGSEGV surfaces here
 # as a negative subprocess returncode (-11).
 LINUX_NATIVE_CRASH_CODES = {-11}
-RUNTIME_STAGE_TOKEN = "run-processor"
 WRAPPER_RUNTIME_BOUNDARY_OWNER = "wrapper-venv-python"
 BLENDER_SUBPROCESS_TIMEOUT_SECONDS = 1800
 DIAGNOSTIC_TAIL_MAX_LINES = 40
@@ -98,7 +101,7 @@ def run(
             "Run setup.py to provision the real runtime."
         )
 
-    published = _run_real_pipeline(
+    validated_output = _run_real_pipeline(
         mesh_path=mesh_path,
         staged_input=staged_input,
         params=params,
@@ -109,8 +112,7 @@ def run(
         workspace_dir=workspace_dir,
         generation_profile=generation_profile or normalize_generation_profile(params),
     )
-    progress(98, "output published")
-    return published
+    return validated_output
 
 
 def _run_real_pipeline(
@@ -159,9 +161,92 @@ def _run_real_pipeline(
         log("running merge stage")
         _run_stage(plan[4], context=context, run_dir=run_dir)
         progress(92, "merge stage complete")
-        return io.publish_output(plan[4].success_path, mesh_path, context=context, workspace_dir=workspace_dir)
+        _validate_merged_output(plan[4].success_path)
+        metadata_mode = normalize_metadata_mode(params)
+        if metadata_mode == "auto":
+            _validate_automatic_humanoid_output(plan[4].success_path)
+            log("output skin and automatic humanoid safety validated")
+        elif metadata_mode == "legacy":
+            log(
+                "output skin structure validated; humanoid safety was skipped by "
+                "Skeleton only mode, so this result is not animation-approved"
+            )
+        else:
+            log("output skin structure validated; strict humanoid metadata validation follows before completion")
+        return plan[4].success_path
     finally:
         _cleanup_staged_files(*staged_files)
+
+
+def _validate_merged_output(output_path: Path) -> None:
+    try:
+        container = read_glb_container(output_path)
+        gltf = container.json
+        skins = gltf.get("skins") if isinstance(gltf.get("skins"), list) else []
+        if len(skins) != 1:
+            raise GltfSkinAnalysisError(f"expected exactly one skin, found {len(skins)}.")
+        meshes = gltf.get("meshes") if isinstance(gltf.get("meshes"), list) else []
+        mesh_nodes = [
+            node
+            for node in gltf.get("nodes", [])
+            if isinstance(node, dict) and isinstance(node.get("mesh"), int)
+        ]
+        if not mesh_nodes:
+            raise GltfSkinAnalysisError("output has no mesh node.")
+        invalid_mesh_nodes = [
+            node
+            for node in mesh_nodes
+            if node["mesh"] < 0 or node["mesh"] >= len(meshes)
+        ]
+        if invalid_mesh_nodes:
+            raise GltfSkinAnalysisError("a mesh node references an invalid mesh index.")
+        unbound_mesh_nodes = [node for node in mesh_nodes if node.get("skin") != 0]
+        if unbound_mesh_nodes:
+            raise GltfSkinAnalysisError(
+                f"{len(unbound_mesh_nodes)} renderable mesh node(s) are not bound to the output skin."
+            )
+        bound_mesh_indices = {int(node["mesh"]) for node in mesh_nodes}
+        renderable_mesh_indices = {
+            mesh_index
+            for mesh_index, mesh in enumerate(meshes)
+            if isinstance(mesh, dict)
+            and any(
+                isinstance(primitive, dict)
+                and isinstance(primitive.get("attributes"), dict)
+                and "POSITION" in primitive["attributes"]
+                for primitive in mesh.get("primitives", [])
+            )
+        }
+        if not bound_mesh_indices:
+            raise GltfSkinAnalysisError("no mesh node is bound to the output skin.")
+        unbound_renderable = renderable_mesh_indices - bound_mesh_indices
+        if unbound_renderable:
+            raise GltfSkinAnalysisError(
+                f"renderable mesh indices {sorted(unbound_renderable)} are not bound to the output skin."
+            )
+        summaries, weight_summary = summarize_joint_weights(
+            container,
+            mesh_indices=bound_mesh_indices,
+        )
+        if not summaries:
+            raise GltfSkinAnalysisError("no output joint has positive vertex weight.")
+        if weight_summary["influenced_vertices"] != weight_summary["vertex_count"]:
+            raise GltfSkinAnalysisError("not every output vertex has a positive skin weight.")
+    except (OSError, GltfSkinAnalysisError, ValueError) as exc:
+        raise PipelineError(
+            "UniRig produced an invalid skin and did not publish it. "
+            f"Validation failed: {exc}"
+        ) from exc
+
+
+def _validate_automatic_humanoid_output(output_path: Path) -> None:
+    try:
+        resolve_humanoid_source(output_path)
+    except (HumanoidResolutionFailure, ValueError) as exc:
+        raise PipelineError(
+            "UniRig could not verify this result as a safe humanoid rig, so automatic mode did not publish it. "
+            f"Validation failed: {exc}. Use legacy mode only for deliberate skeleton inspection, not animation."
+        ) from exc
 
 
 def build_execution_plan(
@@ -175,7 +260,9 @@ def build_execution_plan(
     generation_profile: GenerationProfile | None = None,
 ) -> list[ExecutionStage]:
 
-    stage_token = RUNTIME_STAGE_TOKEN
+    stage_token = re.sub(r"[^A-Za-z0-9_.-]", "_", run_dir.name)
+    if not stage_token:
+        raise PipelineError("UniRig could not derive an isolated runtime stage name for this run.")
     blender_subprocess_stages = _linux_arm64_blender_subprocess_stage_names(context)
     extract_prepare_force_override = _should_force_extract_prepare_override(context)
     staged_prepared = context.unirig_dir / f".modly_stage_input_{stage_token}{prepared_path.suffix.lower()}"
@@ -813,6 +900,7 @@ def _run_command(
     original_input_path: Path | None = None,
     staged_input_path: Path | None = None,
 ) -> None:
+    previous_output_signature = _output_signature(success_path)
     try:
         result = subprocess.run(
             command,
@@ -853,11 +941,15 @@ def _run_command(
         result=result,
         context=context,
         success_path=success_path,
+        stage_name=stage_name,
+        previous_output_signature=previous_output_signature,
     )
     tolerated_linux_crash = _should_tolerate_linux_native_crash(
         result=result,
         context=context,
         success_path=success_path,
+        stage_name=stage_name,
+        previous_output_signature=previous_output_signature,
     )
     log_path = _write_stage_log(
         command=command,
@@ -991,8 +1083,17 @@ def _should_tolerate_windows_native_access_violation(
     result: subprocess.CompletedProcess[str],
     context: RuntimeContext | None,
     success_path: Path,
+    stage_name: str,
+    previous_output_signature: tuple[int, int, int] | None,
 ) -> bool:
-    return _is_windows_native_access_violation(result=result, context=context) and success_path.exists()
+    if not _is_windows_native_access_violation(result=result, context=context):
+        return False
+    if stage_name not in {"extract-prepare", "extract-skin", "merge"}:
+        return False
+    current_signature = _output_signature(success_path)
+    if current_signature is None or current_signature == previous_output_signature:
+        return False
+    return _is_valid_stage_artifact(stage_name=stage_name, success_path=success_path)
 
 
 def _is_windows_native_access_violation(*, result: subprocess.CompletedProcess[str], context: RuntimeContext | None) -> bool:
@@ -1008,8 +1109,17 @@ def _should_tolerate_linux_native_crash(
     result: subprocess.CompletedProcess[str],
     context: RuntimeContext | None,
     success_path: Path,
+    stage_name: str,
+    previous_output_signature: tuple[int, int, int] | None,
 ) -> bool:
-    return _is_linux_native_crash(result=result, context=context) and success_path.exists()
+    if not _is_linux_native_crash(result=result, context=context):
+        return False
+    if stage_name not in {"extract-prepare", "extract-skin", "merge"}:
+        return False
+    current_signature = _output_signature(success_path)
+    if current_signature is None or current_signature == previous_output_signature:
+        return False
+    return _is_valid_stage_artifact(stage_name=stage_name, success_path=success_path)
 
 
 def _is_linux_native_crash(*, result: subprocess.CompletedProcess[str], context: RuntimeContext | None) -> bool:
@@ -1018,6 +1128,89 @@ def _is_linux_native_crash(*, result: subprocess.CompletedProcess[str], context:
     host = context.platform_policy.get("host") if isinstance(context.platform_policy, dict) else None
     host_os = str((host or {}).get("os") or "").strip().lower()
     return host_os == "linux" and result.returncode in LINUX_NATIVE_CRASH_CODES
+
+
+def _output_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    return (int(stat.st_ino), int(stat.st_size), int(stat.st_mtime_ns))
+
+
+def _is_valid_stage_artifact(*, stage_name: str, success_path: Path) -> bool:
+    try:
+        if stage_name in {"extract-prepare", "extract-skin"}:
+            return _is_valid_extract_artifact(
+                stage_name=stage_name,
+                success_path=success_path,
+            )
+        if stage_name == "merge":
+            _validate_merged_output(success_path)
+            return True
+    except (OSError, ValueError, zipfile.BadZipFile, PipelineError):
+        return False
+    return False
+
+
+def _is_valid_extract_artifact(*, stage_name: str, success_path: Path) -> bool:
+    import numpy as np
+
+    with np.load(success_path, allow_pickle=True) as payload:
+        required = {"vertices", "faces"}
+        if not required.issubset(payload.files):
+            return False
+        vertices = np.asarray(payload["vertices"])
+        faces = np.asarray(payload["faces"])
+        if (
+            vertices.ndim != 2
+            or vertices.shape[0] == 0
+            or vertices.shape[1] != 3
+            or faces.ndim != 2
+            or faces.shape[0] == 0
+            or faces.shape[1] != 3
+            or not np.issubdtype(vertices.dtype, np.number)
+            or not np.issubdtype(faces.dtype, np.integer)
+            or not np.isfinite(vertices).all()
+            or int(faces.min()) < 0
+            or int(faces.max()) >= int(vertices.shape[0])
+        ):
+            return False
+        if stage_name == "extract-prepare":
+            return True
+
+        skeleton_keys = {
+            "joints",
+            "skin",
+            "parents",
+            "names",
+            "matrix_local",
+            "tails",
+        }
+        if not skeleton_keys.issubset(payload.files):
+            return False
+        joints = np.asarray(payload["joints"])
+        skin = np.asarray(payload["skin"])
+        parents = np.asarray(payload["parents"])
+        names = np.asarray(payload["names"])
+        matrix_local = np.asarray(payload["matrix_local"])
+        tails = np.asarray(payload["tails"])
+        joint_count = int(joints.shape[0]) if joints.ndim == 2 else 0
+        return bool(
+            joint_count > 0
+            and joints.shape == (joint_count, 3)
+            and tails.shape == (joint_count, 3)
+            and matrix_local.shape == (joint_count, 4, 4)
+            and parents.shape == (joint_count,)
+            and names.shape == (joint_count,)
+            and skin.shape == (vertices.shape[0], joint_count)
+            and np.isfinite(joints).all()
+            and np.isfinite(tails).all()
+            and np.isfinite(matrix_local).all()
+            and np.isfinite(skin).all()
+        )
 
 
 def _stage_log_path(*, run_dir: Path, stage_name: str) -> Path:
@@ -1101,6 +1294,15 @@ def public_error_message(exc: PipelineError) -> str:
     cleanup_prefix = "UniRig staged-file cleanup failed"
     if message.startswith(cleanup_prefix):
         return "UniRig cleanup failed after processing. Inspect extension runtime logs for details."
+
+    actionable_prefixes = (
+        "UniRig produced an invalid skin",
+        "UniRig could not verify this result as a safe humanoid rig",
+        "UniRig could not reserve enough graphics memory",
+        "UniRig could not derive an isolated runtime stage name",
+    )
+    if message.startswith(actionable_prefixes):
+        return message
 
     match = re.search(r"UniRig\s+([\w-]+)\s+(stage|hook)\s+failed", message)
     if match:

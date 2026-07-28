@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +19,21 @@ if str(SRC) not in sys.path:
 
 from unirig_ext import bootstrap, io
 from unirig_ext.bootstrap import RuntimeContext
+from tests.test_humanoid_quality_gate import write_embedded_skin_glb
+
+
+def write_json_glb(target: Path, payload: dict) -> Path:
+    json_chunk = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    while len(json_chunk) % 4:
+        json_chunk += b" "
+    blob = bytearray(b"glTF")
+    blob += struct.pack("<I", 2)
+    blob += struct.pack("<I", 12 + 8 + len(json_chunk))
+    blob += struct.pack("<I", len(json_chunk))
+    blob += b"JSON"
+    blob += json_chunk
+    target.write_bytes(blob)
+    return target
 
 
 class PrepareInputMeshTests(unittest.TestCase):
@@ -100,6 +118,48 @@ class PrepareInputMeshTests(unittest.TestCase):
         self.assertEqual(result.read_bytes(), b"linux-direct")
         run_mock.assert_not_called()
 
+    def test_validate_mesh_input_rejects_an_existing_skin(self) -> None:
+        mesh_path = write_embedded_skin_glb(self.run_dir / "already-rigged.glb")
+
+        with self.assertRaisesRegex(io.InputValidationError, "already contains a skin/rig"):
+            io.validate_mesh_input(mesh_path)
+
+    def test_validate_mesh_input_rejects_animation_without_a_skin(self) -> None:
+        mesh_path = write_json_glb(
+            self.run_dir / "animated-clean-looking.glb",
+            {
+                "asset": {"version": "2.0"},
+                "nodes": [],
+                "animations": [{"channels": [], "samplers": []}],
+            },
+        )
+
+        with self.assertRaisesRegex(io.InputValidationError, "animation data"):
+            io.validate_mesh_input(mesh_path)
+
+    def test_validate_mesh_input_fails_closed_for_unverifiable_fbx(self) -> None:
+        mesh_path = self.run_dir / "possibly-rigged.fbx"
+        mesh_path.write_bytes(b"Kaydara FBX Binary")
+
+        with self.assertRaisesRegex(io.InputValidationError, "cannot yet prove.*clean geometry"):
+            io.validate_mesh_input(mesh_path)
+
+    def test_validate_mesh_input_fails_closed_for_multiple_renderable_meshes(self) -> None:
+        mesh_path = write_json_glb(
+            self.run_dir / "model-plus-debug-sphere.glb",
+            {
+                "asset": {"version": "2.0"},
+                "nodes": [{"mesh": 0}, {"mesh": 1}],
+                "meshes": [
+                    {"primitives": [{"attributes": {"POSITION": 0}}]},
+                    {"primitives": [{"attributes": {"POSITION": 1}}]},
+                ],
+            },
+        )
+
+        with self.assertRaisesRegex(io.InputValidationError, "multiple renderable mesh objects"):
+            io.validate_mesh_input(mesh_path)
+
 
 class PublishOutputTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -178,7 +238,7 @@ class PublishOutputTests(unittest.TestCase):
         self.assertEqual(published.read_bytes(), b"rigged-output")
         self.assertEqual(mesh_path.read_bytes(), b"original-input")
 
-    def test_publish_output_mirrors_linux_arm64_glb_back_to_input_path(self) -> None:
+    def test_publish_output_preserves_linux_arm64_input_path(self) -> None:
         mesh_path = self.temp_dir / "avatar.glb"
         mesh_path.write_bytes(b"original-input")
 
@@ -186,7 +246,7 @@ class PublishOutputTests(unittest.TestCase):
 
         self.assertEqual(published, self.temp_dir / "avatar_unirig.glb")
         self.assertEqual(published.read_bytes(), b"rigged-output")
-        self.assertEqual(mesh_path.read_bytes(), b"rigged-output")
+        self.assertEqual(mesh_path.read_bytes(), b"original-input")
 
     def test_publish_output_raises_actionable_error_when_explicit_destination_copy_fails(self) -> None:
         mesh_path = self.temp_dir / "Descargas" / "avatar.glb"
@@ -220,8 +280,49 @@ class PublishOutputTests(unittest.TestCase):
 
         self.assertEqual(published, workspace_dir / "Workflows" / "avatar_unirig.glb")
         self.assertEqual(published.read_bytes(), b"rigged-output")
-        self.assertEqual(mesh_path.read_bytes(), b"rigged-output")
+        self.assertEqual(mesh_path.read_bytes(), b"original-input")
         self.assertFalse((mesh_path.parent / "avatar_unirig.glb").exists())
+
+    def test_publish_output_bundle_commits_matching_glb_and_sidecar(self) -> None:
+        source_sidecar = self.temp_dir / "merged.rigmeta.json"
+        source_sidecar.write_bytes(b'{"output_sha256":"new"}')
+        output_path = self.temp_dir / "workspace" / "Workflows" / "avatar_unirig.glb"
+
+        published_output, published_sidecar = io.publish_output_bundle(
+            self.source_path,
+            source_sidecar,
+            output_path,
+        )
+
+        self.assertEqual(published_output, output_path)
+        self.assertEqual(published_output.read_bytes(), b"rigged-output")
+        self.assertEqual(published_sidecar.read_bytes(), b'{"output_sha256":"new"}')
+
+    def test_publish_output_bundle_restores_prior_sidecar_when_glb_commit_fails(self) -> None:
+        source_sidecar = self.temp_dir / "merged.rigmeta.json"
+        source_sidecar.write_bytes(b'{"output_sha256":"new"}')
+        output_path = self.temp_dir / "workspace" / "Workflows" / "avatar_unirig.glb"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"prior-output")
+        sidecar_path = output_path.with_name(f"{output_path.stem}.rigmeta.json")
+        sidecar_path.write_bytes(b'{"output_sha256":"prior"}')
+        real_replace = os.replace
+
+        def fail_output_commit(source: str | Path, destination: str | Path) -> None:
+            if Path(destination) == output_path:
+                raise OSError("simulated final GLB commit failure")
+            real_replace(source, destination)
+
+        with mock.patch("unirig_ext.io.os.replace", side_effect=fail_output_commit):
+            with self.assertRaisesRegex(OSError, "final GLB commit"):
+                io.publish_output_bundle(
+                    self.source_path,
+                    source_sidecar,
+                    output_path,
+                )
+
+        self.assertEqual(output_path.read_bytes(), b"prior-output")
+        self.assertEqual(sidecar_path.read_bytes(), b'{"output_sha256":"prior"}')
 
 
 if __name__ == "__main__":

@@ -21,7 +21,8 @@ class DocsContractTests(unittest.TestCase):
         self.assertIn("fallback", readme)
         self.assertIn("input", readme)
         self.assertIn("linux arm64", readme)
-        self.assertIn("secondary", readme)
+        self.assertIn("original input is preserved", readme)
+        self.assertIn("never replaced", readme)
 
     def test_architecture_documents_workspace_publication_flow(self) -> None:
         architecture = ARCHITECTURE.read_text(encoding="utf-8").lower()
@@ -35,7 +36,8 @@ class DocsContractTests(unittest.TestCase):
         self.assertIn("fallback", architecture)
         self.assertIn("input", architecture)
         self.assertIn("linux arm64", architecture)
-        self.assertIn("secondary", architecture)
+        self.assertIn("original clean input is preserved", architecture)
+        self.assertIn("never replaced", architecture)
 
     def test_docs_document_humanoid_contract_sidecar_and_deferred_glb_extras(self) -> None:
         readme = README.read_text(encoding="utf-8").lower()
@@ -65,7 +67,10 @@ class DocsContractTests(unittest.TestCase):
             self.assertIn("topology profile", document)
             self.assertIn("no glb mutation", document)
             self.assertIn("fail closed", document)
-            self.assertIn("fallback warning", document)
+            self.assertIn("safe default", document)
+            self.assertIn("unsafe animation rig", document)
+            self.assertIn("structural-only", document)
+            self.assertIn("not animation-approved", document)
 
     def test_docs_document_generation_profile_vroid_boundary(self) -> None:
         readme = README.read_text(encoding="utf-8").lower()

@@ -410,6 +410,7 @@ def _run_stage_module(payload: dict) -> list[Path]:
     config_payload = payload["config"]
 
     if stage in {"extract-prepare", "extract-skin"}:
+        _clear_extract_output_candidates(payload)
         force_override = "true"
         _run_module_in_unirig_runtime(
             module_name="src.data.extract",
@@ -633,6 +634,24 @@ def _sync_extract_output_contract(payload: dict) -> None:
 
     expected_output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(actual_output, expected_output)
+
+
+def _clear_extract_output_candidates(payload: dict) -> None:
+    input_payload = payload["input"]
+    source_path = Path(input_payload.get("source") or "").expanduser()
+    candidates = [_expected_outputs_for_payload(payload)[0]]
+    if source_path.is_absolute():
+        candidates.extend(
+            [
+                source_path.with_suffix("") / "raw_data.npz",
+                source_path.parent / "raw_data.npz",
+            ]
+        )
+    for candidate in dict.fromkeys(candidates):
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Could not clear stale extract output before running: {candidate}. {exc}") from exc
 
 
 def _actual_extract_output_for_payload(payload: dict) -> Path:

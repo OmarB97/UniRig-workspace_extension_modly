@@ -32,6 +32,7 @@ def write_embedded_skin_glb(
     hair_contamination: bool = False,
     mixed_classes: bool = False,
     missing_weights: bool = False,
+    zero_weights: bool = False,
     shoulder_connectors: bool = False,
     arm_high_region: bool = False,
     high_region_role: str | None = None,
@@ -116,7 +117,10 @@ def write_embedded_skin_glb(
     if non_local_weights:
         positions.append((0.0, -1.65, 0.0))
         joint_rows.append((14, 0, 0, 0))
-    weight_rows = [(1.0, 0.0, 0.0, 0.0) for _ in positions]
+    weight_rows = [
+        (0.0, 0.0, 0.0, 0.0) if zero_weights else (1.0, 0.0, 0.0, 0.0)
+        for _ in positions
+    ]
     return _write_glb(target, nodes=nodes, joints=joints, positions=positions, joint_rows=joint_rows, weight_rows=None if missing_weights else weight_rows, extras=extras)
 
 
@@ -202,6 +206,17 @@ class HumanoidQualityGateTests(unittest.TestCase):
                 run_humanoid_quality_gate(read_glb_container(glb), _declared_roles())
 
             self.assertIn("skin_weight_data_unavailable", {reason["code"] for reason in raised.exception.diagnostic["reasons"]})
+
+    def test_mesh_with_all_zero_weights_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="unirig-qgate-") as temp_dir:
+            glb = write_embedded_skin_glb(Path(temp_dir) / "zero.glb", zero_weights=True)
+
+            with self.assertRaisesRegex(HumanoidQualityGateError, "skin_weight_data_invalid") as raised:
+                run_humanoid_quality_gate(read_glb_container(glb), _declared_roles())
+
+            reasons = raised.exception.diagnostic["reasons"]
+            self.assertIn("skin_weight_data_invalid", {reason["code"] for reason in reasons})
+            self.assertIn("zero total weight", " ".join(reason["message"] for reason in reasons))
 
     def test_non_anatomical_hand_leaf_fails_closed_with_accessory_classification(self) -> None:
         with tempfile.TemporaryDirectory(prefix="unirig-qgate-") as temp_dir:

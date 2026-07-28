@@ -10,7 +10,7 @@ This repository is a **thin wrapper** that preserves Modly's public process boun
 2. `setup.py` acts as the wrapper's **planner/executor** for deterministic upstream staging, host-aware install planning, venv creation, preflight reporting, and readiness persistence.
 3. `bootstrap.ensure_ready()` verifies the staged runtime and returns actionable failures.
 4. `pipeline.run()` adapts Modly inputs to one deterministic upstream execution path and emits Modly-visible stage logs.
-5. `metadata.write_sidecar()` writes the stable `.rigmeta.json` handoff beside the published mesh and appends the sidecar-first `humanoid_contract` when declared humanoid metadata is available.
+5. `metadata.write_sidecar()` completes the stable `.rigmeta.json` handoff against the validated run-local mesh before either file is published. The processor then commits the matching pair under a per-target lock.
 
 This is an **upstream-first** design: the wrapper does not own a second rigging policy engine.
 
@@ -76,15 +76,16 @@ The wrapper may explain which boundary failed, but it must not hide an environme
 4. `pipeline.run()` prepares deterministic input/output paths.
 5. `generation_profile` is resolved before skeleton inference. The default ArticulationXL profile delegates to the upstream task, while the experimental VRoid profile writes deterministic run-local config files without mutating the staged vendor checkout.
 6. Upstream UniRig commands perform extract → skeleton → skin → merge.
-7. The wrapper publishes the canonical `*_unirig.glb` to `workspaceDir/Workflows/` when `workspaceDir` is usable, writes the sidecar beside that canonical file, and emits Modly `done` with `done.result.filePath` pointing at the workspace artifact so `Add to Scene` recognizes it as workflow output.
+7. The wrapper validates the run-local merge, completes its sidecar, then stages and commits the matching pair to `workspaceDir/Workflows/` under a per-target lock. The GLB replacement is the final commit operation. Only then does it emit Modly `done` with `done.result.filePath` pointing at the workspace artifact so `Add to Scene` recognizes it as workflow output.
 8. If `workspaceDir` is missing, empty, or not present on disk, publication falls back to the deterministic source-derived path from `input.filePath` for compatibility.
 
 Canonical publication rules:
 
 - `workspaceDir/Workflows/<input-stem>_unirig.glb` is the primary published artifact when `workspaceDir` is available.
 - The sidecar lives beside the canonical published output, not beside the temporary run directory.
+- A failed run owns only its run-local and uniquely staged files. It does not delete a prior successful pair or another concurrent run's publication.
 - `done.result.filePath` must report the canonical published artifact, not an implementation-internal temp path.
-- On Linux ARM64, any mirror back onto the original input path is secondary compatibility behavior only; it does not change the canonical workspace artifact or the reported `done.result.filePath`.
+- On Linux ARM64, the original clean input is preserved and is never replaced by the rigged output. No compatibility mirror writes back onto the input path; `done.result.filePath` still reports the canonical workspace artifact.
 
 ## Runtime diagnostics boundary
 
@@ -107,7 +108,7 @@ Humanoid contract rules:
 - The contract is sidecar-first and authoritative; `done.result.filePath` remains the unchanged public process result shape.
 - Required core full-body roles and chains must be explicit and validated before claiming humanoid metadata. Toes are optional: declared toe nodes extend the corresponding leg chains, while missing toes keep leg chains valid through the foot nodes. Optional fingers degrade through deterministic warnings when they are absent or partially declared.
 - GLB extras mirroring is deferred so published GLB bytes and hashes remain explicit and the sidecar stays the source of truth.
-- `metadata_mode` is the public output contract switch. `auto` attempts bounded resolution and writes a legacy-compatible fallback warning when no valid source exists; `legacy` omits all humanoid fields; `humanoid` must fail closed before `done` unless a valid contract can be built.
+- `metadata_mode` is the public output contract switch. `auto` is the safe default and blocks publication unless bounded resolution and the humanoid quality gate pass; an unsafe animation rig is refused instead of published with a fallback warning. `legacy` is an explicit diagnostic escape hatch that omits humanoid mapping fields and proves only that the base skin passed structural checks. Legacy output is structural-only and not animation-approved. `humanoid` must fail closed before `done` unless a valid contract can be built.
 - Humanoid resolution priority is deterministic: companion `<output-stem>.humanoid.json`, then read-only GLB extras (`extras.unirig_humanoid`), then semantic resolver evidence from the published output GLB when the output skin/rest/weight evidence is strong enough. Any topology profile compatibility remains narrow and evidence-backed; unknown, ambiguous, contaminated, or contract-insufficient output topology is rejected instead of inferred.
 - The mode switch never mutates GLB bytes: no GLB mutation is part of the contract, and the adjacent sidecar remains authoritative.
 

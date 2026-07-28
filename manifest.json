@@ -1,15 +1,15 @@
 {
   "id": "unirig-process-extension",
-  "name": "UniRig Process Extension",
+  "name": "UniRig Character Rigger",
   "type": "process",
   "entry": "processor.py",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "DrHepa",
   "description": "Upstream-native UniRig process scaffold for Modly workflows.",
   "nodes": [
     {
       "id": "rig-mesh",
-      "name": "Rig Mesh",
+      "name": "Rig Character",
       "input": "mesh",
       "output": "mesh",
       "params_schema": [
@@ -24,41 +24,41 @@
         },
         {
           "id": "metadata_mode",
-          "label": "Metadata Mode",
+          "label": "Rig safety",
           "type": "select",
           "default": "auto",
           "options": [
             {
               "value": "auto",
-              "label": "Auto"
+              "label": "Safe humanoid"
             },
             {
               "value": "legacy",
-              "label": "Legacy Bones"
+              "label": "Skeleton only"
             },
             {
               "value": "humanoid",
-              "label": "Humanoid Contract"
+              "label": "Humanoid metadata"
             }
           ],
-          "tooltip": "Controls .rigmeta.json humanoid contract emission: auto falls back safely, legacy suppresses humanoid data, humanoid fails closed."
+          "tooltip": "Safe humanoid stops when the rig cannot be mapped or trusted. Skeleton only skips humanoid mapping checks."
         },
         {
           "id": "generation_profile",
-          "label": "Generation Profile",
+          "label": "Body model (optional)",
           "type": "select",
           "default": "articulationxl",
           "options": [
             {
               "value": "articulationxl",
-              "label": "ArticulationXL"
+              "label": "General character"
             },
             {
               "value": "vroid",
               "label": "VRoid (Experimental)"
             }
           ],
-          "tooltip": "Selects the skeleton generation prior/config only. VRoid is experimental and does not alter humanoid trust or metadata mode semantics."
+          "tooltip": "Choose the body shape the rigger expects. VRoid support is experimental."
         }
       ]
     }

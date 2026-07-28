@@ -1,7 +1,6 @@
 # pyright: reportMissingImports=false
 
-from __future__ import annotations
-
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -78,6 +77,39 @@ def _resolve_workspace_dir(payload: dict[str, object]) -> Path | None:
     return resolved.resolve()
 
 
+def _reserve_graphics_memory() -> None:
+    """Use this workspace's optional broker without making the extension machine-specific."""
+
+    try:
+        workspace_root = ROOT.parents[2]
+    except IndexError:
+        return
+    broker_path = workspace_root / "vram.py"
+    if not broker_path.is_file():
+        return
+
+    try:
+        spec = importlib.util.spec_from_file_location("modly_vram_broker", broker_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"could not load {broker_path}")
+        broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(broker)
+        ok, why = broker.free(need_gb=14.0, wait_s=180)
+        if not ok:
+            raise pipeline.PipelineError(
+                "UniRig could not reserve enough graphics memory and did not start. "
+                f"{why}"
+            )
+        _log("graphics memory: " + why)
+    except pipeline.PipelineError:
+        raise
+    except Exception as exc:
+        raise pipeline.PipelineError(
+            "UniRig could not reserve enough graphics memory and did not start. "
+            f"The workspace graphics-memory check failed: {exc}"
+        ) from exc
+
+
 def main() -> int:
     try:
         payload = _read_payload()
@@ -98,13 +130,18 @@ def main() -> int:
             raise bootstrap.ProtocolError("rig-mesh requires input.filePath.")
 
         mesh_path = io.validate_mesh_input(Path(file_path))
+        output_path = io.resolve_output_path(mesh_path, workspace_dir)
         bootstrap.reject_private_contracts(payload, params)
         context = bootstrap.ensure_ready()
 
         _progress(5, "bootstrap ready")
         _log(f"Running {context.extension_id}/{node_id}")
 
-        output_path = pipeline.run(
+        # UniRig swallows CUDA OOM during inference and otherwise looks like a
+        # missing-output bug. A workspace may provide its broker at its root.
+        _reserve_graphics_memory()
+
+        validated_output = pipeline.run(
             mesh_path=mesh_path,
             params=params,
             context=context,
@@ -114,14 +151,22 @@ def main() -> int:
             generation_profile=generation_profile,
         )
 
-        metadata.write_sidecar(
-            output_path=output_path,
+        staged_output = validated_output.with_name(output_path.name)
+        io.copy_file(validated_output, staged_output)
+        staged_sidecar = metadata.write_sidecar(
+            output_path=staged_output,
             input_path=mesh_path,
             seed=int(params.get("seed", 12345)),
             context=context,
             metadata_mode=metadata_mode,
             generation_profile=generation_profile,
         )
+        io.publish_output_bundle(
+            source_output=staged_output,
+            source_sidecar=staged_sidecar,
+            output_path=output_path,
+        )
+        _progress(98, "output published")
         _send({"type": "done", "result": {"filePath": str(output_path)}})
         return 0
     except Exception as exc:  # pragma: no cover - exercised through protocol tests

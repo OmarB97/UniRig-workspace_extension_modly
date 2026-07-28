@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Callable
 from unittest import mock
 
+import numpy as np
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSOR = ROOT / "processor.py"
@@ -30,7 +32,6 @@ if str(TESTS) not in sys.path:
 from unirig_ext import blender_bridge, bootstrap, pipeline
 from unirig_ext.bootstrap import RuntimeContext
 from unirig_ext.humanoid_contract import HumanoidContractError
-from fixtures.unirig_real_topology import real_unirig_40_payload
 from test_semantic_humanoid_resolver import short_trunk_output_payload
 
 
@@ -92,6 +93,121 @@ def write_minimal_valid_glb(target: Path) -> Path:
     return target
 
 
+def write_minimal_valid_skinned_glb(
+    target: Path,
+    *,
+    marker: str = "::merged::",
+    misbind_visible_mesh: bool = False,
+) -> Path:
+    """Write a tiny, fully weighted skin for structural publication tests."""
+
+    binary_chunk = (
+        struct.pack(
+            "<9f",
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        )
+        + struct.pack("<12B", *(0 for _ in range(12)))
+        + struct.pack(
+            "<12f",
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+    )
+    payload = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "fixture_mesh", "mesh": 0, "skin": 0},
+            {"name": "bone_0"},
+        ],
+        "skins": [{"joints": [1]}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": 0,
+                            "JOINTS_0": 1,
+                            "WEIGHTS_0": 2,
+                        }
+                    }
+                ]
+            }
+        ],
+        "buffers": [{"byteLength": len(binary_chunk)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12, "target": 34962},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 48, "target": 34962},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"},
+        ],
+        "extras": {"fixtureMarker": marker},
+    }
+    if misbind_visible_mesh:
+        payload["scenes"] = [{"nodes": [0, 1, 2]}]
+        payload["nodes"] = [
+            {"name": "empty_bound_mesh", "mesh": 1, "skin": 0},
+            {"name": "visible_unbound_mesh", "mesh": 0},
+            {"name": "bone_0"},
+        ]
+        payload["skins"] = [{"joints": [2]}]
+        payload["meshes"].append({"primitives": []})
+    json_chunk = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    while len(json_chunk) % 4:
+        json_chunk += b" "
+    while len(binary_chunk) % 4:
+        binary_chunk += b"\x00"
+
+    blob = bytearray(b"glTF")
+    blob += struct.pack("<I", 2)
+    blob += struct.pack("<I", 12 + 8 + len(json_chunk) + 8 + len(binary_chunk))
+    blob += struct.pack("<I", len(json_chunk))
+    blob += b"JSON"
+    blob += json_chunk
+    blob += struct.pack("<I", len(binary_chunk))
+    blob += b"BIN\x00"
+    blob += binary_chunk
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(blob)
+    return target
+
+
+def write_valid_extract_npz(target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        target,
+        vertices=np.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype=np.float32,
+        ),
+        faces=np.asarray([[0, 1, 2]], dtype=np.int64),
+    )
+    return target
+
+
 def write_glb_json(target: Path, payload: dict) -> Path:
     json_chunk = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     while len(json_chunk) % 4:
@@ -108,6 +224,10 @@ def write_glb_json(target: Path, payload: dict) -> Path:
 
 def create_fake_unirig_runtime(extension_root: Path) -> Path:
     runtime_root = extension_root / ".unirig-runtime"
+    merged_fixture = write_minimal_valid_skinned_glb(
+        runtime_root / "fixture-valid-skin.glb",
+        marker="::merged::",
+    )
     unirig_dir = runtime_root / "vendor" / "unirig"
     (unirig_dir / "src" / "data").mkdir(parents=True, exist_ok=True)
     (unirig_dir / "src" / "inference").mkdir(parents=True, exist_ok=True)
@@ -150,17 +270,16 @@ def create_fake_unirig_runtime(extension_root: Path) -> Path:
     )
     (unirig_dir / "src" / "inference" / "merge.py").write_text(
         "from pathlib import Path\n"
+        "import shutil\n"
         "import sys\n"
         "args = {}\n"
         "for item in sys.argv[1:]:\n"
         "    if item.startswith('--') and '=' in item:\n"
         "        key, value = item[2:].split('=', 1)\n"
         "        args[key] = value\n"
-        "source = Path(args['source']).read_bytes()\n"
-        "target = Path(args['target']).read_bytes()\n"
         "output = Path(args['output'])\n"
         "output.parent.mkdir(parents=True, exist_ok=True)\n"
-        "output.write_bytes(target + b'::merged::' + source)\n",
+        f"shutil.copy2({str(merged_fixture)!r}, output)\n",
         encoding="utf-8",
     )
 
@@ -229,16 +348,22 @@ class ProcessorProtocolTests(unittest.TestCase):
 
     def _make_fake_blender_executable(self, *, trace_path: Path, scenario: str) -> Path:
         blender_path = self.temp_dir / f"fake-blender-{scenario}.py"
+        merged_fixture = write_minimal_valid_skinned_glb(
+            self.temp_dir / "fixture-valid-blender-skin.glb",
+            marker="::blender-subprocess::",
+        )
         blender_path.write_text(
             "#!/usr/bin/env python3\n"
             "from __future__ import annotations\n"
             "import json\n"
             "import os\n"
+            "import shutil\n"
             "import sys\n"
             "import time\n"
             "from pathlib import Path\n"
             f"SCENARIO = {scenario!r}\n"
             f"TRACE_PATH = Path({str(trace_path)!r})\n"
+            f"MERGED_FIXTURE = Path({str(merged_fixture)!r})\n"
             "MARKER = 'UNIRIG_BLENDER_STAGE_RESULT='\n"
             "if '--' not in sys.argv:\n"
             "    raise SystemExit('missing payload delimiter')\n"
@@ -278,9 +403,7 @@ class ProcessorProtocolTests(unittest.TestCase):
             "    source = Path(payload['input']['source']).read_bytes()\n"
             "    output_path.write_bytes(source + f\"::blender-subprocess::{payload['stage']}\".encode('utf-8'))\n"
             "else:\n"
-            "    source = Path(payload['input']['source']).read_bytes()\n"
-            "    target = Path(payload['input']['target']).read_bytes()\n"
-            "    output_path.write_bytes(target + b'::blender-subprocess::' + source)\n"
+            "    shutil.copy2(MERGED_FIXTURE, output_path)\n"
             "result = {\n"
             "    'protocol_version': 1,\n"
             "    'stage': payload['stage'],\n"
@@ -546,8 +669,13 @@ class ProcessorProtocolTests(unittest.TestCase):
         self.assertEqual(manifest["entry"], PROCESSOR.name)
         self.assertEqual([node["id"] for node in manifest["nodes"]], ["rig-mesh"])
 
-    def test_processor_emits_progress_and_done_json_lines(self) -> None:
-        result = self._run_processor({"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 7}})
+    def test_processor_emits_progress_and_done_json_lines_in_legacy_mode(self) -> None:
+        result = self._run_processor(
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 7, "metadata_mode": "legacy"},
+            }
+        )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         messages = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
         self.assertTrue(messages, msg="processor emitted no protocol messages")
@@ -559,9 +687,30 @@ class ProcessorProtocolTests(unittest.TestCase):
         self.assertEqual(set(done[0]["result"].keys()), {"filePath"})
         self.assertTrue(done[0]["result"]["filePath"].endswith("mesh_unirig.glb"))
 
+    def test_processor_default_auto_mode_rejects_unverified_humanoid_without_publication(self) -> None:
+        result = self._run_processor(
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 7},
+            }
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        messages = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        self.assertFalse(any(message["type"] == "done" for message in messages))
+        self.assertEqual(messages[-1]["type"], "error")
+        self.assertIn("could not verify this result as a safe humanoid rig", messages[-1]["message"])
+        self.assertIn("automatic mode did not publish it", messages[-1]["message"])
+        self.assertFalse(self.input_mesh.with_name("mesh_unirig.glb").exists())
+
     def test_processor_runs_real_runtime_pipeline_and_writes_sidecar(self) -> None:
         original_input = self.input_mesh.read_bytes()
-        result = self._run_processor({"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 11}})
+        result = self._run_processor(
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 11, "metadata_mode": "legacy"},
+            }
+        )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         messages = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
         self.assertTrue(messages, msg="processor emitted no protocol messages")
@@ -599,7 +748,7 @@ class ProcessorProtocolTests(unittest.TestCase):
         result = self._run_processor(
             {
                 "input": {"filePath": str(source_mesh), "nodeId": "rig-mesh"},
-                "params": {"seed": 11},
+                "params": {"seed": 11, "metadata_mode": "legacy"},
                 "workspaceDir": str(workspace_dir),
             }
         )
@@ -624,7 +773,7 @@ class ProcessorProtocolTests(unittest.TestCase):
         result = self._run_processor(
             {
                 "input": {"filePath": str(source_mesh), "nodeId": "rig-mesh"},
-                "params": {"seed": 13},
+                "params": {"seed": 13, "metadata_mode": "legacy"},
                 "workspaceDir": str(workspace_dir),
             }
         )
@@ -644,7 +793,7 @@ class ProcessorProtocolTests(unittest.TestCase):
         result = self._run_processor(
             {
                 "input": {"filePath": str(source_mesh), "nodeId": "rig-mesh"},
-                "params": {"seed": 17},
+                "params": {"seed": 17, "metadata_mode": "legacy"},
                 "workspaceDir": "   ",
             }
         )
@@ -697,8 +846,9 @@ class ProcessorProtocolTests(unittest.TestCase):
                 workspace_dir: Path | None = None, generation_profile: object | None = None
             ) -> Path:
                 del params, context, progress, log, workspace_dir, generation_profile
-                output_path = mesh_path.with_name(f"{mesh_path.stem}_unirig.glb")
-                output_path.write_bytes(b"published")
+                output_path = self.temp_dir / "run-local" / "merged.glb"
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(b"validated-run-local-output")
                 return output_path
 
             stack.enter_context(mock.patch.object(pipeline_module, "run", side_effect=fake_run))
@@ -722,6 +872,12 @@ class ProcessorProtocolTests(unittest.TestCase):
         self.assertFalse(any(message["type"] == "done" for message in result["messages"]))
         self.assertEqual(result["messages"][-1]["type"], "error")
         self.assertIn("Missing required humanoid role 'hips'", result["messages"][-1]["message"])
+        failed_output = self.input_mesh.with_name(f"{self.input_mesh.stem}_unirig.glb")
+        self.assertFalse(failed_output.exists(), msg="failed publication must not leave a rigged output")
+        self.assertFalse(
+            failed_output.with_name(f"{failed_output.stem}.rigmeta.json").exists(),
+            msg="failed publication must not leave a sidecar",
+        )
 
     def test_processor_keeps_workspace_result_canonical_for_linux_arm64_hosts(self) -> None:
         trace_path = self.temp_dir / "fake-blender-arm64-workspace.jsonl"
@@ -730,13 +886,14 @@ class ProcessorProtocolTests(unittest.TestCase):
         source_mesh = self.temp_dir / "Descargas" / "avatar.glb"
         source_mesh.parent.mkdir(parents=True, exist_ok=True)
         write_minimal_valid_glb(source_mesh)
+        original_source = source_mesh.read_bytes()
         workspace_dir = self.temp_dir / "workspace"
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
         result = self._run_processor_inprocess(
             {
                 "input": {"filePath": str(source_mesh), "nodeId": "rig-mesh"},
-                "params": {"seed": 23},
+                "params": {"seed": 23, "metadata_mode": "legacy"},
                 "workspaceDir": str(workspace_dir),
             }
         )
@@ -747,7 +904,8 @@ class ProcessorProtocolTests(unittest.TestCase):
         output_path = Path(messages[-1]["result"]["filePath"])
         self.assertEqual(output_path, workspace_dir / "Workflows" / "avatar_unirig.glb")
         self.assertTrue(output_path.exists())
-        self.assertEqual(source_mesh.read_bytes(), output_path.read_bytes())
+        self.assertEqual(source_mesh.read_bytes(), original_source)
+        self.assertNotEqual(source_mesh.read_bytes(), output_path.read_bytes())
         self.assertFalse((source_mesh.parent / "avatar_unirig.glb").exists())
         self.assertTrue(trace_path.exists(), msg="fake Blender seam should execute on Linux ARM64 workspace runs")
 
@@ -809,7 +967,13 @@ class ProcessorProtocolTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(pipeline_module, "run", side_effect=fake_run))
 
         def configure_metadata(metadata_module: object, stack: ExitStack) -> None:
-            stack.enter_context(mock.patch.object(metadata_module, "write_sidecar", return_value=self.input_mesh.with_suffix(".rigmeta.json")))
+            def fake_write_sidecar(*, output_path: Path, **kwargs: object) -> Path:
+                del kwargs
+                sidecar_path = output_path.with_name(f"{output_path.stem}.rigmeta.json")
+                sidecar_path.write_text("{}", encoding="utf-8")
+                return sidecar_path
+
+            stack.enter_context(mock.patch.object(metadata_module, "write_sidecar", side_effect=fake_write_sidecar))
 
         result = self._run_processor_inprocess_with_pipeline_patches(
             {"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 43}},
@@ -836,7 +1000,13 @@ class ProcessorProtocolTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(pipeline_module, "run", side_effect=fake_run))
 
         def configure_metadata(metadata_module: object, stack: ExitStack) -> None:
-            stack.enter_context(mock.patch.object(metadata_module, "write_sidecar", return_value=self.input_mesh.with_suffix(".rigmeta.json")))
+            def fake_write_sidecar(*, output_path: Path, **kwargs: object) -> Path:
+                del kwargs
+                sidecar_path = output_path.with_name(f"{output_path.stem}.rigmeta.json")
+                sidecar_path.write_text("{}", encoding="utf-8")
+                return sidecar_path
+
+            stack.enter_context(mock.patch.object(metadata_module, "write_sidecar", side_effect=fake_write_sidecar))
 
         result = self._run_processor_inprocess_with_pipeline_patches(
             {"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"generation_profile": "vroid"}},
@@ -906,7 +1076,14 @@ class ProcessorProtocolTests(unittest.TestCase):
         self.assertIn("valid humanoid", result["messages"][-1]["message"])
 
     def test_processor_humanoid_mode_insufficient_output_reports_contract_boundary_without_done(self) -> None:
-        write_glb_json(self.input_mesh, real_unirig_40_payload())
+        write_glb_json(
+            self.input_mesh,
+            {
+                "asset": {"version": "2.0"},
+                "nodes": [],
+                "extras": {"unirig_humanoid": {}},
+            },
+        )
 
         def configure_pipeline(pipeline_module: object, stack: ExitStack) -> None:
             def fake_run(
@@ -936,7 +1113,10 @@ class ProcessorProtocolTests(unittest.TestCase):
         trace_path = self.temp_dir / "hook-trace.jsonl"
 
         result = self._run_processor(
-            {"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 13}},
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 13, "metadata_mode": "legacy"},
+            },
             UNIRIG_SKELETON_COMMAND=f'{sys.executable} "{ROOT / "tests" / "fixtures" / "process_stage_hook.py"}"',
             UNIRIG_HOOK_TRACE_FILE=str(trace_path),
         )
@@ -969,7 +1149,10 @@ class ProcessorProtocolTests(unittest.TestCase):
         self._enable_linux_arm64_blender_seam(blender_path=blender_path)
 
         result = self._run_processor_inprocess(
-            {"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 101}}
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 101, "metadata_mode": "legacy"},
+            }
         )
 
         self.assertEqual(result["exit_code"], 0, msg=result["stderr"])
@@ -1057,7 +1240,10 @@ class ProcessorProtocolTests(unittest.TestCase):
 
         windows_trace = self.temp_dir / "fake-blender-windows.jsonl"
         windows_result = self._run_processor_inprocess(
-            {"input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"}, "params": {"seed": 109}},
+            {
+                "input": {"filePath": str(self.input_mesh), "nodeId": "rig-mesh"},
+                "params": {"seed": 109, "metadata_mode": "legacy"},
+            },
             UNIRIG_TEST_PREPARE_PASSTHROUGH="1",
         )
 
@@ -1488,7 +1674,6 @@ class PipelineGuardrailTests(unittest.TestCase):
     def test_run_command_tolerates_windows_native_access_violation_for_extract_prepare_when_output_exists(self) -> None:
         output_path = self.temp_dir / "skeleton_npz" / "input" / pipeline.SKIN_DATA_NAME
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(b"ready")
         result = subprocess.CompletedProcess(
             args=["fake"],
             returncode=-1073741819,
@@ -1496,7 +1681,12 @@ class PipelineGuardrailTests(unittest.TestCase):
             stderr="native crash after write",
         )
 
-        with mock.patch("unirig_ext.pipeline.subprocess.run", return_value=result):
+        def write_fresh_valid_archive(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            del args, kwargs
+            write_valid_extract_npz(output_path)
+            return result
+
+        with mock.patch("unirig_ext.pipeline.subprocess.run", side_effect=write_fresh_valid_archive):
             pipeline._run_command(
                 ["fake"],
                 cwd=self.temp_dir,
@@ -1542,7 +1732,6 @@ class PipelineGuardrailTests(unittest.TestCase):
     def test_run_command_tolerates_linux_native_crash_for_extract_prepare_when_output_exists(self) -> None:
         output_path = self.temp_dir / "skeleton_npz" / "input" / pipeline.SKIN_DATA_NAME
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(b"ready")
         result = subprocess.CompletedProcess(
             args=["fake"],
             returncode=-11,
@@ -1550,7 +1739,12 @@ class PipelineGuardrailTests(unittest.TestCase):
             stderr="native crash after write",
         )
 
-        with mock.patch("unirig_ext.pipeline.subprocess.run", return_value=result):
+        def write_fresh_valid_archive(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            del args, kwargs
+            write_valid_extract_npz(output_path)
+            return result
+
+        with mock.patch("unirig_ext.pipeline.subprocess.run", side_effect=write_fresh_valid_archive):
             pipeline._run_command(
                 ["fake"],
                 cwd=self.temp_dir,
@@ -1567,6 +1761,74 @@ class PipelineGuardrailTests(unittest.TestCase):
         self.assertIn("native crash after write", log_text)
         self.assertIn(f"save to: {output_path}", log_text)
         self.assertIn("tolerated_linux_native_crash: true", log_text)
+
+    def test_run_command_rejects_fresh_junk_npz_after_linux_native_crash(self) -> None:
+        output_path = self.temp_dir / "skeleton_npz" / "input" / pipeline.SKIN_DATA_NAME
+        result = subprocess.CompletedProcess(
+            args=["fake"],
+            returncode=-11,
+            stdout=f"save to: {output_path}\n",
+            stderr="native crash after partial write",
+        )
+
+        def write_junk_archive(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            del args, kwargs
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(output_path, junk=np.asarray([1], dtype=np.int64))
+            return result
+
+        with mock.patch("unirig_ext.pipeline.subprocess.run", side_effect=write_junk_archive):
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline._run_command(
+                    ["fake"],
+                    cwd=self.temp_dir,
+                    context=self.context,
+                    success_path=output_path,
+                    run_dir=self.run_dir,
+                    stage_name="extract-prepare",
+                    log_stage_name="extract-prepare",
+                )
+
+        self.assertIn(
+            "tolerated_linux_native_crash: false",
+            self._stage_log_path("extract-prepare").read_text(encoding="utf-8"),
+        )
+
+    def test_run_command_rejects_stale_valid_npz_after_windows_native_crash(self) -> None:
+        output_path = self.temp_dir / "skeleton_npz" / "input" / pipeline.SKIN_DATA_NAME
+        write_valid_extract_npz(output_path)
+        result = subprocess.CompletedProcess(
+            args=["fake"],
+            returncode=-1073741819,
+            stdout="",
+            stderr="native crash before replacing prior output",
+        )
+
+        with mock.patch("unirig_ext.pipeline.subprocess.run", return_value=result):
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline._run_command(
+                    ["fake"],
+                    cwd=self.temp_dir,
+                    context=self._context(host_os="windows"),
+                    success_path=output_path,
+                    run_dir=self.run_dir,
+                    stage_name="extract-prepare",
+                    log_stage_name="extract-prepare",
+                )
+
+        self.assertIn(
+            "tolerated_windows_native_access_violation: false",
+            self._stage_log_path("extract-prepare").read_text(encoding="utf-8"),
+        )
+
+    def test_merged_output_validation_rejects_weights_from_an_unbound_visible_mesh(self) -> None:
+        output_path = write_minimal_valid_skinned_glb(
+            self.temp_dir / "misbound.glb",
+            misbind_visible_mesh=True,
+        )
+
+        with self.assertRaisesRegex(pipeline.PipelineError, "not bound"):
+            pipeline._validate_merged_output(output_path)
 
     def test_run_command_still_fails_for_linux_native_crash_without_output(self) -> None:
         output_path = self.temp_dir / "skeleton_npz" / "missing" / pipeline.SKIN_DATA_NAME
@@ -1703,12 +1965,40 @@ class PipelineGuardrailTests(unittest.TestCase):
             seed=23,
         )
 
-        self.assertEqual(plan[0].runtime_input_name, ".modly_stage_input_run-processor.obj")
-        self.assertEqual(plan[2].runtime_input_name, ".modly_stage_skeleton_run-processor.fbx")
-        self.assertIn("--time=modly_extract_run-processor", plan[0].command)
-        self.assertIn("--time=modly_extract_run-processor", plan[2].command)
+        self.assertEqual(plan[0].runtime_input_name, ".modly_stage_input_run-fixed.obj")
+        self.assertEqual(plan[2].runtime_input_name, ".modly_stage_skeleton_run-fixed.fbx")
+        self.assertIn("--time=modly_extract_run-fixed", plan[0].command)
+        self.assertIn("--time=modly_extract_run-fixed", plan[2].command)
         self.assertTrue(plan[0].runtime_input_path.is_relative_to(self.context.unirig_dir))
         self.assertTrue(plan[2].runtime_input_path.is_relative_to(self.context.unirig_dir))
+
+    def test_build_execution_plan_isolates_upstream_staging_names_per_run(self) -> None:
+        prepared_path = self.run_dir / "prepared.obj"
+        prepared_path.write_bytes(b"prepared")
+        other_run_dir = self.run_dir.with_name("run-other")
+        other_run_dir.mkdir(parents=True)
+        other_prepared_path = other_run_dir / "prepared.obj"
+        other_prepared_path.write_bytes(b"prepared")
+
+        first_plan = pipeline.build_execution_plan(
+            mesh_path=self.temp_dir / "avatar.obj",
+            prepared_path=prepared_path,
+            run_dir=self.run_dir,
+            context=self.context,
+            seed=23,
+        )
+        second_plan = pipeline.build_execution_plan(
+            mesh_path=self.temp_dir / "avatar.obj",
+            prepared_path=other_prepared_path,
+            run_dir=other_run_dir,
+            context=self.context,
+            seed=23,
+        )
+
+        self.assertNotEqual(first_plan[0].runtime_input_path, second_plan[0].runtime_input_path)
+        self.assertNotEqual(first_plan[2].runtime_input_path, second_plan[2].runtime_input_path)
+        self.assertIn("run-fixed", first_plan[0].runtime_input_name)
+        self.assertIn("run-other", second_plan[0].runtime_input_name)
 
     def test_build_execution_plan_forces_extract_prepare_override_on_linux_arm64_only(self) -> None:
         prepared_path = self.run_dir / "prepared.glb"
